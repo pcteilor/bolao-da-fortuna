@@ -1,0 +1,43 @@
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/.vercel/
+frontend/.env
+frontend/.env.local
+frontend/.env.development.local
+frontend/.env.production.local
+
+# Ignore all WordPress/public files by default.
+public/*
+!public/wp-content/
+public/wp-content/*
+!public/wp-content/plugins/
+!public/wp-content/themes/
+public/wp-content/plugins/*
+public/wp-content/themes/*
+
+# Keep only our custom plugin and theme.
+!public/wp-content/plugins/bolao-da-fortuna-core/
+!public/wp-content/plugins/bolao-da-fortuna-core/**
+!public/wp-content/themes/bolao-da-fortuna-hub/
+!public/wp-content/themes/bolao-da-fortuna-hub/**
+
+# WordPress generated content
+public/wp-content/uploads/
+public/wp-content/cache/
+public/wp-content/upgrade/
+public/wp-content/ai1wm-backups/
+public/wp-content/backups-dup-lite/
+public/wp-content/languages/
+
+# Local / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Logs
+*.log
+
+# Git
+.git/
