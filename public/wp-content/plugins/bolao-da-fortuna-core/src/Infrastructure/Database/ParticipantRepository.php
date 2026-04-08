@@ -81,6 +81,25 @@ class ParticipantRepository {
 		return $this->find_membership( $pool_id, $user_id );
 	}
 
+	public function summarize_pool( int $pool_id ): array {
+		$participants = $this->list_by_pool( $pool_id );
+		$summary      = array(
+			'total_shares'       => 0,
+			'total_participants' => count( $participants ),
+			'total_managers'     => 0,
+		);
+
+		foreach ( $participants as $participant ) {
+			$summary['total_shares'] += (int) $participant['shares'];
+
+			if ( 'manager' === ( $participant['role'] ?? 'participant' ) ) {
+				$summary['total_managers']++;
+			}
+		}
+
+		return $summary;
+	}
+
 	private function map_row( array $row ): array {
 		$user = get_user_by( 'id', (int) $row['user_id'] );
 

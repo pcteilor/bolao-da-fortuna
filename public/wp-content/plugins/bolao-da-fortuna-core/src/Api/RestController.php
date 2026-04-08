@@ -79,6 +79,31 @@ class RestController {
 					'permission_callback' => array( $this, 'can_manage_pool' ),
 				),
 			),
+			'/pools/(?P<id>\d+)/strategy' => array(
+				'methods'             => 'POST',
+				'callback'            => array( $this, 'calculate_pool_strategy' ),
+				'permission_callback' => array( $this, 'can_manage_pool' ),
+			),
+			'/pools/(?P<id>\d+)/bets' => array(
+				'methods'             => 'GET',
+				'callback'            => array( $this, 'list_pool_bets' ),
+				'permission_callback' => array( $this, 'can_read_pool' ),
+			),
+			'/pools/(?P<id>\d+)/bets/generate' => array(
+				'methods'             => 'POST',
+				'callback'            => array( $this, 'generate_pool_bets' ),
+				'permission_callback' => array( $this, 'can_manage_pool' ),
+			),
+			'/pools/(?P<id>\d+)/results' => array(
+				'methods'             => 'GET',
+				'callback'            => array( $this, 'list_pool_results' ),
+				'permission_callback' => array( $this, 'can_read_pool' ),
+			),
+			'/pools/(?P<id>\d+)/results/check' => array(
+				'methods'             => 'POST',
+				'callback'            => array( $this, 'check_pool_results' ),
+				'permission_callback' => array( $this, 'can_manage_pool' ),
+			),
 			'/results' => array(
 				'methods'             => 'GET',
 				'callback'            => array( $this, 'results' ),
@@ -132,11 +157,19 @@ class RestController {
 	}
 
 	public function results( WP_REST_Request $request ): WP_REST_Response {
-		$limit = max( 1, min( 50, (int) $request->get_param( 'limit' ) ?: 10 ) );
+		$limit    = max( 1, min( 50, (int) $request->get_param( 'limit' ) ?: 10 ) );
+		$settings = get_option( 'bolao_da_fortuna_settings', get_option( 'bolao_lira_settings', array() ) );
 
 		return new WP_REST_Response(
 			array(
 				'items' => $this->draw_repository->latest( $limit ),
+				'sync'  => array(
+					'status'       => $settings['last_sync_status'] ?? 'idle',
+					'last_attempt' => $settings['last_sync_attempt_at'] ?? null,
+					'last_success' => $settings['last_sync_success_at'] ?? null,
+					'last_error'   => $settings['last_sync_error_message'] ?? '',
+					'imported'     => (int) ( $settings['last_sync_imported'] ?? 0 ),
+				),
 			)
 		);
 	}
@@ -197,7 +230,7 @@ class RestController {
 			return new WP_REST_Response( array( 'message' => 'Bolão não encontrado.' ), 404 );
 		}
 
-		$pool['participants'] = $this->participant_repository->list_by_pool( (int) $pool['id'] );
+		$pool = $this->hydrate_pool( $pool );
 
 		return new WP_REST_Response( array( 'item' => $pool ) );
 	}
@@ -217,7 +250,7 @@ class RestController {
 		}
 
 		$this->participant_repository->upsert( (int) $pool['id'], get_current_user_id(), 1, 'manager' );
-		$pool['participants'] = $this->participant_repository->list_by_pool( (int) $pool['id'] );
+		$pool = $this->hydrate_pool( $pool );
 
 		return new WP_REST_Response( $pool, 201 );
 	}
@@ -232,7 +265,7 @@ class RestController {
 			return new WP_REST_Response( array( 'message' => 'Bolão não encontrado.' ), 404 );
 		}
 
-		$pool['participants'] = $this->participant_repository->list_by_pool( (int) $pool['id'] );
+		$pool = $this->hydrate_pool( $pool );
 
 		return new WP_REST_Response( $pool );
 	}
@@ -250,7 +283,8 @@ class RestController {
 
 		return new WP_REST_Response(
 			array(
-				'items' => $this->participant_repository->list_by_pool( (int) $pool['id'] ),
+				'items'   => $this->participant_repository->list_by_pool( (int) $pool['id'] ),
+				'summary' => $this->participant_repository->summarize_pool( (int) $pool['id'] ),
 			)
 		);
 	}
@@ -283,8 +317,194 @@ class RestController {
 
 		return new WP_REST_Response(
 			array(
-				'item'  => $participant,
-				'items' => $this->participant_repository->list_by_pool( $pool_id ),
+				'item'    => $participant,
+				'items'   => $this->participant_repository->list_by_pool( $pool_id ),
+				'summary' => $this->participant_repository->summarize_pool( $pool_id ),
+			)
+		);
+	}
+
+	public function calculate_pool_strategy( WP_REST_Request $request ): WP_REST_Response {
+		$pool = $this->pool_repository->find( (int) $request->get_param( 'id' ) );
+
+		if ( ! $pool ) {
+			return new WP_REST_Response( array( 'message' => 'Bolão não encontrado.' ), 404 );
+		}
+
+		$budget   = null !== $request->get_param( 'budget' ) ? (float) $request->get_param( 'budget' ) : (float) $pool['total_budget'];
+		$strategy = $this->strategy_service->calculate( $budget );
+		$persist  = null === $request->get_param( 'persist' ) ? true : rest_sanitize_boolean( $request->get_param( 'persist' ) );
+
+		if ( $persist ) {
+			$pool = $this->pool_repository->update(
+				(int) $pool['id'],
+				array(
+					'total_budget' => $budget,
+					'strategy'     => $strategy['strategy'],
+				)
+			);
+		}
+
+		return new WP_REST_Response(
+			array(
+				'item'     => $pool ? $this->hydrate_pool( $pool ) : null,
+				'strategy' => $strategy,
+			)
+		);
+	}
+
+	public function list_pool_bets( WP_REST_Request $request ): WP_REST_Response {
+		$pool = $this->pool_repository->find_accessible(
+			(int) $request->get_param( 'id' ),
+			get_current_user_id(),
+			$this->user_can_manage_all()
+		);
+
+		if ( ! $pool ) {
+			return new WP_REST_Response( array( 'message' => 'Bolão não encontrado.' ), 404 );
+		}
+
+		$contest_number = null !== $request->get_param( 'contest_number' ) ? (int) $request->get_param( 'contest_number' ) : null;
+		$items          = $this->bet_repository->list_by_pool( (int) $pool['id'], $contest_number );
+
+		return new WP_REST_Response(
+			array(
+				'items'   => $items,
+				'summary' => array(
+					'total_bets' => count( $items ),
+					'total_cost' => round( array_sum( array_map( static fn( array $bet ): float => (float) $bet['cost'], $items ) ), 2 ),
+				),
+			)
+		);
+	}
+
+	public function generate_pool_bets( WP_REST_Request $request ): WP_REST_Response {
+		$pool = $this->pool_repository->find( (int) $request->get_param( 'id' ) );
+
+		if ( ! $pool ) {
+			return new WP_REST_Response( array( 'message' => 'Bolão não encontrado.' ), 404 );
+		}
+
+		$contest_number = null !== $request->get_param( 'contest_number' ) ? (int) $request->get_param( 'contest_number' ) : ( ! empty( $pool['target_contest'] ) ? (int) $pool['target_contest'] : null );
+		$persist        = null === $request->get_param( 'persist' ) ? true : rest_sanitize_boolean( $request->get_param( 'persist' ) );
+		$strategy       = $request->get_param( 'strategy' );
+
+		if ( ! is_array( $strategy ) || empty( $strategy ) ) {
+			$strategy = $pool['strategy'] ?? array();
+		}
+
+		if ( ! is_array( $strategy ) || empty( $strategy ) ) {
+			$type     = (int) $request->get_param( 'type' );
+			$quantity = (int) $request->get_param( 'quantity' );
+
+			if ( $type >= 6 && $quantity > 0 ) {
+				$strategy = array(
+					array(
+						'type'     => $type,
+						'quantity' => $quantity,
+					),
+				);
+			}
+		}
+
+		if ( ! is_array( $strategy ) || empty( $strategy ) ) {
+			return new WP_REST_Response( array( 'message' => 'Defina uma estratégia ou informe tipo e quantidade.' ), 400 );
+		}
+
+		$generated = array();
+
+		foreach ( $strategy as $entry ) {
+			$type     = isset( $entry['type'] ) ? (int) $entry['type'] : 0;
+			$quantity = isset( $entry['quantity'] ) ? (int) $entry['quantity'] : 0;
+
+			if ( $type < 6 || $quantity < 1 ) {
+				continue;
+			}
+
+			$bets = $this->bet_generator_service->generate( $type, $quantity );
+
+			if ( $persist ) {
+				$bets = $this->bet_repository->persist_generated_bets( (int) $pool['id'], $bets, $contest_number );
+			}
+
+			$generated = array_merge( $generated, $bets );
+		}
+
+		return new WP_REST_Response(
+			array(
+				'items'   => $generated,
+				'summary' => array(
+					'total_generated' => count( $generated ),
+					'total_cost'      => round( array_sum( array_map( static fn( array $bet ): float => (float) $bet['cost'], $generated ) ), 2 ),
+					'contest_number'  => $contest_number,
+				),
+			)
+		);
+	}
+
+	public function list_pool_results( WP_REST_Request $request ): WP_REST_Response {
+		$pool = $this->pool_repository->find_accessible(
+			(int) $request->get_param( 'id' ),
+			get_current_user_id(),
+			$this->user_can_manage_all()
+		);
+
+		if ( ! $pool ) {
+			return new WP_REST_Response( array( 'message' => 'Bolão não encontrado.' ), 404 );
+		}
+
+		$contest_number = null !== $request->get_param( 'contest_number' ) ? (int) $request->get_param( 'contest_number' ) : null;
+		$items          = $this->result_repository->list_by_pool( (int) $pool['id'], $contest_number );
+
+		return new WP_REST_Response(
+			array(
+				'items'   => $items,
+				'summary' => array(
+					'total_results' => count( $items ),
+					'total_prizes'  => round( array_sum( array_map( static fn( array $result ): float => (float) $result['prize_amount'], $items ) ), 2 ),
+					'total_hits'    => count( array_filter( $items, static fn( array $result ): bool => ! empty( $result['tier'] ) ) ),
+				),
+			)
+		);
+	}
+
+	public function check_pool_results( WP_REST_Request $request ): WP_REST_Response {
+		$pool = $this->pool_repository->find( (int) $request->get_param( 'id' ) );
+
+		if ( ! $pool ) {
+			return new WP_REST_Response( array( 'message' => 'Bolão não encontrado.' ), 404 );
+		}
+
+		$contest_number = null !== $request->get_param( 'contest_number' ) ? (int) $request->get_param( 'contest_number' ) : ( ! empty( $pool['target_contest'] ) ? (int) $pool['target_contest'] : null );
+
+		if ( ! $contest_number ) {
+			return new WP_REST_Response( array( 'message' => 'Defina um concurso alvo para conferir os jogos.' ), 400 );
+		}
+
+		$draw = $this->draw_repository->find_by_contest_number( $contest_number );
+
+		if ( ! $draw ) {
+			return new WP_REST_Response( array( 'message' => 'Concurso ainda não sincronizado localmente.' ), 404 );
+		}
+
+		$bets = $this->bet_repository->list_by_pool( (int) $pool['id'], $contest_number );
+
+		if ( empty( $bets ) ) {
+			return new WP_REST_Response( array( 'message' => 'Nenhum jogo encontrado para este bolão e concurso.' ), 404 );
+		}
+
+		$results = $this->result_checker_service->check( $bets, $draw['drawn_numbers'] );
+		$this->result_repository->persist_checked_results( (int) $draw['id'], $results );
+		$items = $this->result_repository->list_by_pool( (int) $pool['id'], $contest_number );
+
+		return new WP_REST_Response(
+			array(
+				'draw'    => $draw,
+				'items'   => $items,
+				'summary' => array(
+					'total_results' => count( $items ),
+					'total_hits'    => count( array_filter( $items, static fn( array $result ): bool => ! empty( $result['tier'] ) ) ),
+				),
 			)
 		);
 	}
@@ -422,6 +642,13 @@ class RestController {
 			'strategy'       => is_array( $strategy ) ? $strategy : null,
 			'status'         => $status,
 		);
+	}
+
+	private function hydrate_pool( array $pool ): array {
+		$pool['participants']        = $this->participant_repository->list_by_pool( (int) $pool['id'] );
+		$pool['participant_summary'] = $this->participant_repository->summarize_pool( (int) $pool['id'] );
+
+		return $pool;
 	}
 
 	private function user_can_manage_all( ?int $user_id = null ): bool {

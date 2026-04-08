@@ -22,11 +22,14 @@ export default function LoginPage() {
     try {
       await loginWithWordPress(login, password);
       const user = await fetchCurrentUser();
+      const nextPath =
+        new URLSearchParams(window.location.search).get("next") || "/painel";
 
       setSuccess(
         `Sessão iniciada para ${user.name}. Perfil: ${user.can_manage ? "gestão" : "participante"}.`,
       );
-      router.push("/painel");
+      router.replace(nextPath);
+      router.refresh();
     } catch (submissionError) {
       setError(
         submissionError instanceof Error
